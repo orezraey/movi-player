@@ -19,6 +19,7 @@ export class SoftwareVideoDecoder {
   private generation = 0;
   private inFlightPackets = 0;
   private configToken = 0;
+  private preferYuv = true;
 
   constructor(bindings: WasmBindings) {
     this.bindings = bindings;
@@ -136,6 +137,7 @@ export class SoftwareVideoDecoder {
           extradata,
           targetFps: this.targetFps,
           threadCount: 1,
+          preferYuv: this.preferYuv,
         });
         if (token !== this.configToken) {
           client.terminate();
@@ -209,12 +211,23 @@ export class SoftwareVideoDecoder {
     );
   }
 
+  disablePlanarYuv(): void {
+    if (!this.preferYuv) return;
+    this.preferYuv = false;
+    if (this.workerClient) {
+      this.workerClient.post({ type: "setPreferYuv", preferYuv: false });
+    }
+    Logger.warn(TAG, "Disabled planar YUV output; falling back to RGBA frames");
+  }
+
   async flush(): Promise<void> {
     this.packetQueue = [];
     if (this.workerClient) {
       // Drain queued packets and B-frames (WebCodecs flush semantics) before
       // resetting the decoder, otherwise EOF flush discards in-flight frames.
-      await this.workerClient.drain(this.generation);
+      const drainGen = this.generation;
+      await this.workerClient.drain(drainGen);
+      if (!this.isConfigured || this.generation !== drainGen) return;
       this.inFlightPackets = 0;
       this.lastProcessedTimestamp = -1;
       return;

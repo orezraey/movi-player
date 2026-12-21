@@ -68,6 +68,7 @@ type SwWasmModule = {
   _movi_sw_decode_audio_batch: (
     ctx: number,
     blob: number,
+    blobLen: number,
     sizes: number,
     ptss: number,
     count: number,
@@ -131,7 +132,12 @@ async function initModule(wasmModule?: WebAssembly.Module | null, wasmUrl?: stri
     print: () => {},
     printErr: () => {},
   };
+  let loaded: SwWasmModule;
   if (wasmModule) {
+    let rejectInst: ((err: unknown) => void) | null = null;
+    const instFailed = new Promise<never>((_resolve, reject) => {
+      rejectInst = reject;
+    });
     opts.instantiateWasm = (
       imports: WebAssembly.Imports,
       success: (inst: WebAssembly.Instance) => void,
@@ -140,16 +146,24 @@ async function initModule(wasmModule?: WebAssembly.Module | null, wasmUrl?: stri
         (instance) => success(instance),
         (err) => {
           post({ type: "error", message: `Worker instantiateWasm failed: ${err}` });
+          rejectInst?.(err);
         },
       );
     };
+    try {
+      loaded = (await Promise.race([
+        createMoviModule(opts),
+        instFailed,
+      ])) as SwWasmModule;
+    } catch {
+      return false;
+    }
   } else if (wasmUrl) {
     opts.locateFile = (path: string) => (path.endsWith(".wasm") ? wasmUrl : path);
+    loaded = (await createMoviModule(opts)) as SwWasmModule;
   } else {
     return false;
   }
-
-  const loaded = (await createMoviModule(opts)) as SwWasmModule;
   if (typeof loaded._movi_sw_create !== "function") {
     return false;
   }
@@ -371,6 +385,7 @@ function handleDecodeAudioBatch(msg: {
     const consumed = mod._movi_sw_decode_audio_batch(
       swCtx,
       blobPtr,
+      blobLen,
       sizesPtr,
       ptssPtr,
       msg.count,
@@ -502,6 +517,10 @@ ctxWorker.onmessage = async (ev: MessageEvent) => {
       }
       case "setSkipFrame": {
         if (mod && swCtx) mod._movi_sw_set_skip_frame(swCtx, msg.skipVal | 0);
+        break;
+      }
+      case "setPreferYuv": {
+        preferYuv = !!msg.preferYuv;
         break;
       }
       case "drain": {

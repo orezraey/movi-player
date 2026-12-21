@@ -3109,6 +3109,8 @@ export class MoviPlayer extends EventEmitter<PlayerEventMap> {
         // Use canvas with WebCodecs (or WASM software if forced)
         this.videoDecoder = new MoviVideoDecoder(forceSoftware);
         this.videoRenderer = new CanvasRenderer(config.canvas);
+        this.videoRenderer.onPlanarYuvUnsupported = () =>
+          this.videoDecoder?.disablePlanarYuv();
         // A source that OPENS in data-saver (the adaptive path reloads into
         // exactly that) has a configured video track and no picture. Say so
         // now, or the renderer spends the track believing one is coming.

@@ -719,6 +719,10 @@ export class MoviVideoDecoder {
     }
   }
 
+  disablePlanarYuv(): void {
+    this.swDecoder?.disablePlanarYuv();
+  }
+
   /**
    * Recreate the decoder after a fatal error
    */

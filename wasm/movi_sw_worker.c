@@ -7,7 +7,9 @@
 
 #include "movi.h"
 #include <libavutil/imgutils.h>
+#include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
   AVCodecContext *dec_ctx;
@@ -15,6 +17,10 @@ typedef struct {
   AVFrame *frame;
   AVFrame *resampled_frame;
   SwrContext *swr_ctx;
+  int swr_in_fmt;
+  int swr_in_rate;
+  int swr_in_ch;
+  int swr_out_ch;
   SwsContext *sws_ctx;
 
   int downmix_to_stereo;
@@ -60,12 +66,10 @@ static void sw_abatch_free(MoviSwContext *ctx) {
   ctx->abatch_nb_samples = 0;
   ctx->abatch_has_pts = 0;
   ctx->abatch_pts_sec = 0.0;
-  ctx->frame_valid = 0;
-  ctx->yuv_out_size = 0;
 }
 
 static int sw_abatch_ensure(MoviSwContext *ctx, int channels, int need) {
-  if (channels <= 0)
+  if (channels <= 0 || need <= 0 || need > INT_MAX / (int)sizeof(float))
     return -1;
   if (ctx->abatch && ctx->abatch_channels != channels)
     sw_abatch_free(ctx);
@@ -78,8 +82,13 @@ static int sw_abatch_ensure(MoviSwContext *ctx, int channels, int need) {
   }
   if (need > ctx->abatch_capacity) {
     int cap = ctx->abatch_capacity ? ctx->abatch_capacity : 8192;
-    while (cap < need)
+    while (cap < need) {
+      if (cap > INT_MAX / 2) {
+        cap = need;
+        break;
+      }
       cap *= 2;
+    }
     for (int i = 0; i < channels; i++) {
       float *p = realloc(ctx->abatch[i], (size_t)cap * sizeof(float));
       if (!p)
@@ -91,17 +100,27 @@ static int sw_abatch_ensure(MoviSwContext *ctx, int channels, int need) {
   return 0;
 }
 
+static void sw_reset_swr(MoviSwContext *ctx) {
+  if (ctx->swr_ctx)
+    swr_free(&ctx->swr_ctx);
+  ctx->swr_in_fmt = -1;
+  ctx->swr_in_rate = 0;
+  ctx->swr_in_ch = 0;
+  ctx->swr_out_ch = 0;
+}
+
 static void sw_close_decoder(MoviSwContext *ctx) {
   if (!ctx)
     return;
   if (ctx->dec_ctx)
     avcodec_free_context(&ctx->dec_ctx);
-  if (ctx->swr_ctx)
-    swr_free(&ctx->swr_ctx);
+  sw_reset_swr(ctx);
   if (ctx->sws_ctx) {
     sws_freeContext(ctx->sws_ctx);
     ctx->sws_ctx = NULL;
   }
+  ctx->frame_valid = 0;
+  ctx->yuv_out_size = 0;
   sw_abatch_free(ctx);
 }
 
@@ -114,6 +133,7 @@ MoviSwContext *movi_sw_create(void) {
   ctx->frame = av_frame_alloc();
   ctx->resampled_frame = av_frame_alloc();
   ctx->downmix_to_stereo = 1;
+  ctx->swr_in_fmt = -1;
   if (!ctx->pkt || !ctx->frame || !ctx->resampled_frame) {
     if (ctx->pkt) av_packet_free(&ctx->pkt);
     if (ctx->frame) av_frame_free(&ctx->frame);
@@ -231,8 +251,7 @@ void movi_sw_set_downmix(MoviSwContext *ctx, int enable) {
   if (ctx->downmix_to_stereo == next)
     return;
   ctx->downmix_to_stereo = next;
-  if (ctx->swr_ctx)
-    swr_free(&ctx->swr_ctx);
+  sw_reset_swr(ctx);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -254,8 +273,7 @@ void movi_sw_flush(MoviSwContext *ctx) {
     return;
   if (ctx->dec_ctx)
     avcodec_flush_buffers(ctx->dec_ctx);
-  if (ctx->swr_ctx)
-    swr_free(&ctx->swr_ctx);
+  sw_reset_swr(ctx);
   ctx->abatch_nb_samples = 0;
   ctx->abatch_has_pts = 0;
   ctx->abatch_pts_sec = 0.0;
@@ -291,16 +309,28 @@ int movi_sw_send_video(MoviSwContext *ctx, uint8_t *data, int size,
   return sw_send_packet(ctx, data, size, pts_sec, dts_sec, keyframe);
 }
 
-static void sw_copy_plane(uint8_t *dst, const uint8_t *src, int linesize,
-                          int row_bytes, int rows) {
+static int sw_copy_plane(uint8_t *dst, const uint8_t *src, int linesize,
+                         int row_bytes, int rows) {
+  if (!dst || !src || row_bytes <= 0 || rows <= 0)
+    return -1;
+  if (linesize > 0) {
+    if (linesize < row_bytes)
+      return -1;
+  } else if (linesize < 0) {
+    if (linesize == INT_MIN || -linesize < row_bytes)
+      return -1;
+  } else {
+    return -1;
+  }
   if (linesize == row_bytes) {
     memcpy(dst, src, (size_t)row_bytes * (size_t)rows);
-    return;
+    return 0;
   }
   for (int y = 0; y < rows; y++) {
     memcpy(dst + (size_t)y * (size_t)row_bytes,
            src + (ptrdiff_t)y * (ptrdiff_t)linesize, (size_t)row_bytes);
   }
+  return 0;
 }
 
 /*
@@ -374,19 +404,24 @@ int movi_sw_pack_video_yuv(MoviSwContext *ctx) {
       (ctx->out_pix_fmt != 1 && ctx->out_pix_fmt != 2))
     return -1;
 
-  int bpp = (ctx->out_pix_fmt == 2) ? 2 : 1;
+  int64_t bpp = (ctx->out_pix_fmt == 2) ? 2 : 1;
   int w = ctx->frame->width;
   int h = ctx->frame->height;
+  if (w <= 0 || h <= 0)
+    return -1;
   int uv_w = (w + 1) >> 1;
   int uv_h = (h + 1) >> 1;
-  int y_row = w * bpp;
-  int uv_row = uv_w * bpp;
-  int y_bytes = y_row * h;
-  int uv_bytes = uv_row * uv_h;
-  int total = y_bytes + uv_bytes * 2;
-  if (total <= 0 || !ctx->frame->data[0] || !ctx->frame->data[1] ||
-      !ctx->frame->data[2])
+  int64_t y_row = (int64_t)w * bpp;
+  int64_t uv_row = (int64_t)uv_w * bpp;
+  if (y_row > INT_MAX || uv_row > INT_MAX)
     return -1;
+  int64_t y_bytes = y_row * (int64_t)h;
+  int64_t uv_bytes = uv_row * (int64_t)uv_h;
+  int64_t total64 = y_bytes + uv_bytes * 2;
+  if (total64 <= 0 || total64 > INT_MAX || (uint64_t)total64 > (uint64_t)SIZE_MAX ||
+      !ctx->frame->data[0] || !ctx->frame->data[1] || !ctx->frame->data[2])
+    return -1;
+  int total = (int)total64;
 
   if (!ctx->yuv_buffer || ctx->yuv_buffer_size < total) {
     if (ctx->yuv_buffer)
@@ -400,12 +435,16 @@ int movi_sw_pack_video_yuv(MoviSwContext *ctx) {
     ctx->yuv_buffer_size = total;
   }
 
-  sw_copy_plane(ctx->yuv_buffer, ctx->frame->data[0], ctx->frame->linesize[0],
-                y_row, h);
-  sw_copy_plane(ctx->yuv_buffer + y_bytes, ctx->frame->data[1],
-                ctx->frame->linesize[1], uv_row, uv_h);
-  sw_copy_plane(ctx->yuv_buffer + y_bytes + uv_bytes, ctx->frame->data[2],
-                ctx->frame->linesize[2], uv_row, uv_h);
+  if (sw_copy_plane(ctx->yuv_buffer, ctx->frame->data[0], ctx->frame->linesize[0],
+                    (int)y_row, h) < 0 ||
+      sw_copy_plane(ctx->yuv_buffer + (size_t)y_bytes, ctx->frame->data[1],
+                    ctx->frame->linesize[1], (int)uv_row, uv_h) < 0 ||
+      sw_copy_plane(ctx->yuv_buffer + (size_t)y_bytes + (size_t)uv_bytes,
+                    ctx->frame->data[2], ctx->frame->linesize[2], (int)uv_row,
+                    uv_h) < 0) {
+    ctx->yuv_out_size = 0;
+    return -1;
+  }
 
   ctx->yuv_out_size = total;
   return total;
@@ -459,6 +498,31 @@ int movi_sw_convert_current_rgba(MoviSwContext *ctx, int max_width) {
       dst_w, dst_h, AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
   if (!ctx->sws_ctx)
     return -1;
+
+  int sws_cs;
+  switch (ctx->frame->colorspace) {
+  case AVCOL_SPC_BT709:
+    sws_cs = SWS_CS_ITU709;
+    break;
+  case AVCOL_SPC_BT2020_NCL:
+  case AVCOL_SPC_BT2020_CL:
+    sws_cs = SWS_CS_BT2020;
+    break;
+  case AVCOL_SPC_BT470BG:
+  case AVCOL_SPC_SMPTE170M:
+    sws_cs = SWS_CS_ITU601;
+    break;
+  default:
+    sws_cs = (src_w >= 1280 || src_h >= 720) ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    break;
+  }
+  int src_range = (ctx->frame->color_range == AVCOL_RANGE_JPEG ||
+                   ctx->frame->format == AV_PIX_FMT_YUVJ420P)
+                      ? 1
+                      : 0;
+  sws_setColorspaceDetails(ctx->sws_ctx, sws_getCoefficients(sws_cs), src_range,
+                           sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16,
+                           1 << 16);
 
   av_image_fill_arrays(ctx->rgb_frame->data, ctx->rgb_frame->linesize,
                        ctx->rgb_buffer, AV_PIX_FMT_RGBA, dst_w, dst_h, 1);
@@ -540,6 +604,13 @@ static int sw_receive_audio_fltp(MoviSwContext *ctx) {
   if (!needs_resample)
     return 0;
 
+  if (ctx->swr_ctx &&
+      (ctx->swr_in_fmt != ctx->frame->format ||
+       ctx->swr_in_rate != ctx->frame->sample_rate ||
+       ctx->swr_in_ch != in_ch || ctx->swr_out_ch != target_ch)) {
+    sw_reset_swr(ctx);
+  }
+
   if (!ctx->swr_ctx) {
     AVChannelLayout out_layout;
     memset(&out_layout, 0, sizeof(AVChannelLayout));
@@ -566,12 +637,18 @@ static int sw_receive_audio_fltp(MoviSwContext *ctx) {
     if (r < 0 || !ctx->swr_ctx)
       return -1;
     if (swr_init(ctx->swr_ctx) < 0) {
-      swr_free(&ctx->swr_ctx);
+      sw_reset_swr(ctx);
       return -1;
     }
+    ctx->swr_in_fmt = ctx->frame->format;
+    ctx->swr_in_rate = ctx->frame->sample_rate;
+    ctx->swr_in_ch = in_ch;
+    ctx->swr_out_ch = target_ch;
   }
 
   int max_out = swr_get_out_samples(ctx->swr_ctx, ctx->frame->nb_samples);
+  if (max_out <= 0)
+    return -1;
   av_frame_unref(ctx->resampled_frame);
   ctx->resampled_frame->nb_samples = max_out;
   ctx->resampled_frame->format = AV_SAMPLE_FMT_FLTP;
@@ -633,9 +710,10 @@ static int sw_abatch_append(MoviSwContext *ctx, double fallback_pts_sec) {
 }
 
 EMSCRIPTEN_KEEPALIVE
-int movi_sw_decode_audio_batch(MoviSwContext *ctx, uint8_t *blob,
+int movi_sw_decode_audio_batch(MoviSwContext *ctx, uint8_t *blob, int blob_len,
                                int32_t *sizes, double *ptss_sec, int count) {
-  if (!ctx || !ctx->dec_ctx || !blob || !sizes || !ptss_sec || count <= 0)
+  if (!ctx || !ctx->dec_ctx || !blob || blob_len < 0 || !sizes || !ptss_sec ||
+      count <= 0)
     return -1;
 
   ctx->abatch_nb_samples = 0;
@@ -647,7 +725,7 @@ int movi_sw_decode_audio_batch(MoviSwContext *ctx, uint8_t *blob,
 
   for (int i = 0; i < count; i++) {
     int size = sizes[i];
-    if (size < 0)
+    if (size < 0 || offset + (int64_t)size > (int64_t)blob_len)
       return consumed > 0 ? consumed : -1;
     double pts_sec = ptss_sec[i];
     int ret = sw_send_packet(ctx, blob + offset, size, pts_sec, pts_sec, 1);

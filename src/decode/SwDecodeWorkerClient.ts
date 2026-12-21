@@ -79,8 +79,14 @@ export class SwDecodeWorkerClient {
       this.onMessage?.(msg);
     };
     this.worker.onerror = (ev) => {
-      Logger.warn(TAG, `Worker error: ${ev.message || "unknown"}`);
-      this.onMessage?.({ type: "error", message: ev.message || "worker error" });
+      const message = ev.message || "worker error";
+      Logger.warn(TAG, `Worker error: ${message}`);
+      const errMsg: SwWorkerMessage = { type: "error", message };
+      for (const [, resolve] of this.pending) {
+        resolve(errMsg);
+      }
+      this.pending.clear();
+      this.onMessage?.(errMsg);
     };
   }
 
@@ -240,11 +246,6 @@ export class SwDecodeWorkerClient {
       resolve({ type: "error", message: "terminated" });
     }
     this.pending.clear();
-    try {
-      this.worker.postMessage({ type: "close" });
-    } catch {
-      /* ignore */
-    }
     this.worker.terminate();
   }
 }

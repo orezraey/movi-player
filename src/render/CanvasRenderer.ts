@@ -348,6 +348,9 @@ export class CanvasRenderer {
   getFrameStats(): { presented: number; dropped: number } {
     return { presented: this.framesPresented, dropped: this.framesDropped };
   }
+  /** Called once per source if planar YUV shaders or textures cannot run. */
+  onPlanarYuvUnsupported: (() => void) | null = null;
+  private _yuvFallbackNotified: boolean = false;
   /** Called for every frame that reaches the screen — drives the element's
    *  requestVideoFrameCallback. */
   onFramePresented: ((mediaTime: number) => void) | null = null;
@@ -638,6 +641,7 @@ export class CanvasRenderer {
     this._perfArmedAt = 0; // stamped on the first sample once playback is live
     this.resetRafCadence();
     this._hostContentionLogged = false;
+    this._yuvFallbackNotified = false;
 
     // Set rotation from metadata
     if (rotation !== undefined) {
@@ -2123,6 +2127,7 @@ export class CanvasRenderer {
       this.vrPitchVel = 0;
     } else if (this.gl && this.texture) {
       // Restore CLAMP_TO_EDGE for the flat path when leaving VR.
+      this.gl.activeTexture(this.gl.TEXTURE0);
       this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
       this.gl.texParameteri(
         this.gl.TEXTURE_2D,
@@ -3979,6 +3984,12 @@ export class CanvasRenderer {
     };
   }
 
+  private notifyPlanarYuvUnsupported(): void {
+    if (this._yuvFallbackNotified) return;
+    this._yuvFallbackNotified = true;
+    this.onPlanarYuvUnsupported?.();
+  }
+
   private uploadPlanarYuvFrame(
     gl: WebGL2RenderingContext,
     frame: PlanarYuvFrame,
@@ -4012,34 +4023,35 @@ export class CanvasRenderer {
     const srcType = is10 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_BYTE;
 
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-
-    const planes: Array<[WebGLTexture, number, number, Uint8Array | Uint16Array]> = [
-      [textures[0], w, h, frame.yPlane],
-      [textures[1], uvW, uvH, frame.uPlane],
-      [textures[2], uvW, uvH, frame.vPlane],
-    ];
-    for (let i = 0; i < 3; i++) {
-      const [tex, pw, ph, data] = planes[i];
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      if (canSubImage) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pw, ph, srcFmt, srcType, data);
-      } else {
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          internalFmt,
-          pw,
-          ph,
-          0,
-          srcFmt,
-          srcType,
-          data,
-        );
+    try {
+      const planes: Array<[WebGLTexture, number, number, Uint8Array | Uint16Array]> = [
+        [textures[0], w, h, frame.yPlane],
+        [textures[1], uvW, uvH, frame.uPlane],
+        [textures[2], uvW, uvH, frame.vPlane],
+      ];
+      for (let i = 0; i < 3; i++) {
+        const [tex, pw, ph, data] = planes[i];
+        gl.activeTexture(gl.TEXTURE0 + i);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        if (canSubImage) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pw, ph, srcFmt, srcType, data);
+        } else {
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            internalFmt,
+            pw,
+            ph,
+            0,
+            srcFmt,
+            srcType,
+            data,
+          );
+        }
       }
+    } finally {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     }
-
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
 
     if (!canSubImage) {
       this.yuvTexFmt = frame.format;
@@ -4064,10 +4076,15 @@ export class CanvasRenderer {
       if (this.yuv10Locs.ySize) gl.uniform2f(this.yuv10Locs.ySize, w, h);
       if (this.yuv10Locs.uvSize) gl.uniform2f(this.yuv10Locs.uvSize, uvW, uvH);
       // AVColorTransferCharacteristic: 16 = SMPTE2084 (PQ)
+      const drawingSpace = (
+        gl as unknown as { drawingBufferColorSpace?: string }
+      ).drawingBufferColorSpace;
+      const isNativePqCanvas =
+        this.hasNativeHDRSupport &&
+        this.hdrEnabled &&
+        drawingSpace === "rec2100-pq";
       const applyPq =
-        !this.hasNativeHDRSupport &&
-        this.isHDRSource &&
-        frame.colorTransfer === 16
+        this.isHDRSource && frame.colorTransfer === 16 && !isNativePqCanvas
           ? 1.0
           : 0.0;
       if (this.yuv10Locs.applyPq) gl.uniform1f(this.yuv10Locs.applyPq, applyPq);
@@ -4085,16 +4102,23 @@ export class CanvasRenderer {
   ): boolean {
     if (!this.texture) return false;
     const prog = this.uploadPlanarYuvFrame(gl, frame);
-    if (!prog) return false;
+    if (!prog) {
+      if (!frame.closed) this.notifyPlanarYuvUnsupported();
+      return false;
+    }
     const w = frame.codedWidth;
     const h = frame.codedHeight;
     if (!this.vrYuvFbo) {
       this.vrYuvFbo = gl.createFramebuffer();
     }
-    if (!this.vrYuvFbo) return false;
+    if (!this.vrYuvFbo) {
+      this.notifyPlanarYuvUnsupported();
+      return false;
+    }
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    if (this.vrYuvW !== w || this.vrYuvH !== h) {
+    const reallocated = this.vrYuvW !== w || this.vrYuvH !== h;
+    if (reallocated) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       this.vrYuvW = w;
       this.vrYuvH = h;
@@ -4107,6 +4131,16 @@ export class CanvasRenderer {
       this.texture,
       0,
     );
+    if (
+      reallocated &&
+      gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+    ) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.vrYuvW = 0;
+      this.vrYuvH = 0;
+      this.notifyPlanarYuvUnsupported();
+      return false;
+    }
     gl.viewport(0, 0, w, h);
     gl.useProgram(prog);
     this.setRoundUniformOff(prog);
@@ -4135,6 +4169,9 @@ export class CanvasRenderer {
     frame: RenderSource,
   ): void {
     if (isPlanarYuvFrame(frame)) return;
+    // Direct RGBA upload overwrites this.texture's size/internalFormat.
+    this.vrYuvW = 0;
+    this.vrYuvH = 0;
     try {
       if (this.isHighBitDepth) {
         gl.texImage2D(
@@ -4320,6 +4357,18 @@ export class CanvasRenderer {
       const x = (this.width - scaledWidth) / 2;
       const y = (this.height - scaledHeight) / 2;
 
+      // Upload planar YUV before clearing so a shader/texture failure leaves
+      // the previous frame intact and triggers the RGBA fallback.
+      let activeProgram: WebGLProgram = this.program;
+      if (isPlanarYuvFrame(frame)) {
+        const yuvProg = this.uploadPlanarYuvFrame(gl, frame);
+        if (!yuvProg) {
+          if (!frame.closed) this.notifyPlanarYuvUnsupported();
+          return;
+        }
+        activeProgram = yuvProg;
+      }
+
       // GL Draw steps:
       gl.viewport(0, 0, this.width, this.height);
       // Smooth letterbox color transition (lerp toward target every frame for ~60fps smooth)
@@ -4364,13 +4413,8 @@ export class CanvasRenderer {
       const viewportY = this.height - (y + scaledHeight);
       gl.viewport(x, viewportY, scaledWidth, scaledHeight);
 
-      // Bind texture & upload frame
-      let activeProgram: WebGLProgram = this.program;
-      if (isPlanarYuvFrame(frame)) {
-        const yuvProg = this.uploadPlanarYuvFrame(gl, frame);
-        if (!yuvProg) return;
-        activeProgram = yuvProg;
-      } else {
+      // Bind texture & upload frame for non-planar sources
+      if (!isPlanarYuvFrame(frame)) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.texture);
 
@@ -6626,6 +6670,13 @@ export class CanvasRenderer {
         this.gl.deleteFramebuffer(this.vrYuvFbo);
         this.vrYuvFbo = null;
       }
+      this.vrYuvW = 0;
+      this.vrYuvH = 0;
+      this.yuvTexW = 0;
+      this.yuvTexH = 0;
+      this.yuvTexUvW = 0;
+      this.yuvTexUvH = 0;
+      this.yuvTexFmt = null;
       if (this.program) this.gl.deleteProgram(this.program);
       if (this.yuv8Program) {
         this.gl.deleteProgram(this.yuv8Program);
