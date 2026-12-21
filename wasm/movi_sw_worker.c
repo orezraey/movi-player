@@ -7,6 +7,7 @@
 
 #include "movi.h"
 #include <libavutil/imgutils.h>
+#include <stddef.h>
 
 typedef struct {
   AVCodecContext *dec_ctx;
@@ -25,6 +26,17 @@ typedef struct {
   int out_width;
   int out_height;
   double out_pts_sec;
+
+  /* Last packed planar YUV video output (YUV420P / YUV420P10LE) */
+  uint8_t *yuv_buffer;
+  int yuv_buffer_size;
+  int yuv_out_size;
+  int frame_valid;
+  int out_pix_fmt; /* 0 = other/rgba, 1 = yuv420p, 2 = yuv420p10le */
+  int out_color_space;
+  int out_color_range;
+  int out_color_primaries;
+  int out_color_trc;
 
   /* Accumulated FLTP audio batch output */
   float **abatch;
@@ -48,6 +60,8 @@ static void sw_abatch_free(MoviSwContext *ctx) {
   ctx->abatch_nb_samples = 0;
   ctx->abatch_has_pts = 0;
   ctx->abatch_pts_sec = 0.0;
+  ctx->frame_valid = 0;
+  ctx->yuv_out_size = 0;
 }
 
 static int sw_abatch_ensure(MoviSwContext *ctx, int channels, int need) {
@@ -120,6 +134,7 @@ void movi_sw_destroy(MoviSwContext *ctx) {
   if (ctx->resampled_frame) av_frame_free(&ctx->resampled_frame);
   if (ctx->rgb_frame) av_frame_free(&ctx->rgb_frame);
   if (ctx->rgb_buffer) av_free(ctx->rgb_buffer);
+  if (ctx->yuv_buffer) av_free(ctx->yuv_buffer);
   free(ctx);
 }
 
@@ -165,6 +180,9 @@ int movi_sw_open_video(MoviSwContext *ctx, int codec_id, int width, int height,
   ctx->out_width = 0;
   ctx->out_height = 0;
   ctx->out_pts_sec = -1.0;
+  ctx->frame_valid = 0;
+  ctx->yuv_out_size = 0;
+  ctx->out_pix_fmt = 0;
   return 0;
 }
 
@@ -241,6 +259,8 @@ void movi_sw_flush(MoviSwContext *ctx) {
   ctx->abatch_nb_samples = 0;
   ctx->abatch_has_pts = 0;
   ctx->abatch_pts_sec = 0.0;
+  ctx->frame_valid = 0;
+  ctx->yuv_out_size = 0;
 }
 
 static int sw_send_packet(MoviSwContext *ctx, uint8_t *data, int size,
@@ -271,18 +291,31 @@ int movi_sw_send_video(MoviSwContext *ctx, uint8_t *data, int size,
   return sw_send_packet(ctx, data, size, pts_sec, dts_sec, keyframe);
 }
 
+static void sw_copy_plane(uint8_t *dst, const uint8_t *src, int linesize,
+                          int row_bytes, int rows) {
+  if (linesize == row_bytes) {
+    memcpy(dst, src, (size_t)row_bytes * (size_t)rows);
+    return;
+  }
+  for (int y = 0; y < rows; y++) {
+    memcpy(dst + (size_t)y * (size_t)row_bytes,
+           src + (ptrdiff_t)y * (ptrdiff_t)linesize, (size_t)row_bytes);
+  }
+}
+
 /*
- * Receive one decoded video frame and convert it to RGBA capped at max_width.
+ * Receive one decoded video frame WITHOUT running sws_scale.
  * Returns:
- *   0 = RGBA output ready
- *   2 = frame decoded, intentionally skipped before sws_scale (pts < min_pts_sec)
+ *   0 = decoded frame ready in ctx->frame (call pack_video_yuv or convert_current_rgba)
+ *   2 = frame decoded, intentionally skipped (pts < min_pts_sec)
  *   <0 = AVERROR(EAGAIN) / EOF / error
  */
 EMSCRIPTEN_KEEPALIVE
-int movi_sw_receive_video_rgba(MoviSwContext *ctx, int max_width,
-                               double min_pts_sec) {
+int movi_sw_receive_video_frame(MoviSwContext *ctx, double min_pts_sec) {
   if (!ctx || !ctx->dec_ctx || !ctx->frame)
     return -1;
+  ctx->frame_valid = 0;
+  ctx->yuv_out_size = 0;
   int ret = avcodec_receive_frame(ctx->dec_ctx, ctx->frame);
   if (ret != 0)
     return ret;
@@ -302,6 +335,95 @@ int movi_sw_receive_video_rgba(MoviSwContext *ctx, int max_width,
 
   if (min_pts_sec >= 0.0 && pts_sec >= 0.0 && pts_sec < min_pts_sec)
     return 2;
+
+  ctx->out_width = src_w;
+  ctx->out_height = src_h;
+  ctx->out_color_space = (int)ctx->frame->colorspace;
+  ctx->out_color_range = (int)ctx->frame->color_range;
+  ctx->out_color_primaries = (int)ctx->frame->color_primaries;
+  ctx->out_color_trc = (int)ctx->frame->color_trc;
+
+  switch ((enum AVPixelFormat)ctx->frame->format) {
+  case AV_PIX_FMT_YUV420P:
+    ctx->out_pix_fmt = 1;
+    break;
+  case AV_PIX_FMT_YUVJ420P:
+    ctx->out_pix_fmt = 1;
+    ctx->out_color_range = (int)AVCOL_RANGE_JPEG;
+    break;
+  case AV_PIX_FMT_YUV420P10LE:
+    ctx->out_pix_fmt = 2;
+    break;
+  default:
+    ctx->out_pix_fmt = 0;
+    break;
+  }
+
+  ctx->frame_valid = 1;
+  return 0;
+}
+
+/*
+ * Pack the current decoded planar YUV frame (YUV420P or YUV420P10LE) tightly
+ * into ctx->yuv_buffer as [Y][U][V] for zero-copy transfer to the renderer.
+ * Returns total packed byte size, or <= 0 on error/unsupported format.
+ */
+EMSCRIPTEN_KEEPALIVE
+int movi_sw_pack_video_yuv(MoviSwContext *ctx) {
+  if (!ctx || !ctx->frame_valid ||
+      (ctx->out_pix_fmt != 1 && ctx->out_pix_fmt != 2))
+    return -1;
+
+  int bpp = (ctx->out_pix_fmt == 2) ? 2 : 1;
+  int w = ctx->frame->width;
+  int h = ctx->frame->height;
+  int uv_w = (w + 1) >> 1;
+  int uv_h = (h + 1) >> 1;
+  int y_row = w * bpp;
+  int uv_row = uv_w * bpp;
+  int y_bytes = y_row * h;
+  int uv_bytes = uv_row * uv_h;
+  int total = y_bytes + uv_bytes * 2;
+  if (total <= 0 || !ctx->frame->data[0] || !ctx->frame->data[1] ||
+      !ctx->frame->data[2])
+    return -1;
+
+  if (!ctx->yuv_buffer || ctx->yuv_buffer_size < total) {
+    if (ctx->yuv_buffer)
+      av_free(ctx->yuv_buffer);
+    ctx->yuv_buffer = av_malloc((size_t)total);
+    if (!ctx->yuv_buffer) {
+      ctx->yuv_buffer_size = 0;
+      ctx->yuv_out_size = 0;
+      return -1;
+    }
+    ctx->yuv_buffer_size = total;
+  }
+
+  sw_copy_plane(ctx->yuv_buffer, ctx->frame->data[0], ctx->frame->linesize[0],
+                y_row, h);
+  sw_copy_plane(ctx->yuv_buffer + y_bytes, ctx->frame->data[1],
+                ctx->frame->linesize[1], uv_row, uv_h);
+  sw_copy_plane(ctx->yuv_buffer + y_bytes + uv_bytes, ctx->frame->data[2],
+                ctx->frame->linesize[2], uv_row, uv_h);
+
+  ctx->yuv_out_size = total;
+  return total;
+}
+
+/*
+ * Convert the already-received ctx->frame into RGBA capped at max_width.
+ * Used as a fallback for pixel formats other than YUV420P / YUV420P10LE.
+ */
+EMSCRIPTEN_KEEPALIVE
+int movi_sw_convert_current_rgba(MoviSwContext *ctx, int max_width) {
+  if (!ctx || !ctx->frame_valid || !ctx->frame)
+    return -1;
+
+  int src_w = ctx->frame->width;
+  int src_h = ctx->frame->height;
+  if (src_w <= 0 || src_h <= 0)
+    return -1;
 
   int cap = max_width > 0 ? max_width : 1920;
   int dst_w = src_w;
@@ -347,6 +469,44 @@ int movi_sw_receive_video_rgba(MoviSwContext *ctx, int max_width,
   ctx->out_width = dst_w;
   ctx->out_height = dst_h;
   return 0;
+}
+
+/*
+ * Receive one decoded video frame and convert it to RGBA capped at max_width.
+ * Returns:
+ *   0 = RGBA output ready
+ *   2 = frame decoded, intentionally skipped before sws_scale (pts < min_pts_sec)
+ *   <0 = AVERROR(EAGAIN) / EOF / error
+ */
+EMSCRIPTEN_KEEPALIVE
+int movi_sw_receive_video_rgba(MoviSwContext *ctx, int max_width,
+                               double min_pts_sec) {
+  int ret = movi_sw_receive_video_frame(ctx, min_pts_sec);
+  if (ret != 0)
+    return ret;
+  return movi_sw_convert_current_rgba(ctx, max_width);
+}
+
+EMSCRIPTEN_KEEPALIVE int movi_sw_video_pix_fmt(MoviSwContext *ctx) {
+  return ctx ? ctx->out_pix_fmt : 0;
+}
+EMSCRIPTEN_KEEPALIVE uint8_t *movi_sw_video_yuv_ptr(MoviSwContext *ctx) {
+  return ctx ? ctx->yuv_buffer : NULL;
+}
+EMSCRIPTEN_KEEPALIVE int movi_sw_video_yuv_size(MoviSwContext *ctx) {
+  return ctx ? ctx->yuv_out_size : 0;
+}
+EMSCRIPTEN_KEEPALIVE int movi_sw_video_color_space(MoviSwContext *ctx) {
+  return ctx ? ctx->out_color_space : 0;
+}
+EMSCRIPTEN_KEEPALIVE int movi_sw_video_color_range(MoviSwContext *ctx) {
+  return ctx ? ctx->out_color_range : 0;
+}
+EMSCRIPTEN_KEEPALIVE int movi_sw_video_color_primaries(MoviSwContext *ctx) {
+  return ctx ? ctx->out_color_primaries : 0;
+}
+EMSCRIPTEN_KEEPALIVE int movi_sw_video_color_trc(MoviSwContext *ctx) {
+  return ctx ? ctx->out_color_trc : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE uint8_t *movi_sw_video_rgba_ptr(MoviSwContext *ctx) {

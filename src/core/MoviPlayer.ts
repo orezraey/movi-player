@@ -52,6 +52,7 @@ import {
 } from "../utils/Storyboard";
 import { probeLinkBandwidth } from "../utils/bandwidthProbe";
 import { MoviVideoDecoder } from "../decode/VideoDecoder";
+import type { DecodedVideoFrame } from "../decode/PlanarYuvFrame";
 import { MoviAudioDecoder } from "../decode/AudioDecoder";
 import { CodecParser } from "../decode/CodecParser";
 import { SubtitleDecoder } from "../decode/SubtitleDecoder";
@@ -4239,7 +4240,7 @@ export class MoviPlayer extends EventEmitter<PlayerEventMap> {
     // picture is actually running — a paused or seeking player has no seam to
     // hide — and only when both renditions count time from the same origin,
     // since the splice compares their frames by raw timestamp.
-    let primed: { decoder: MoviVideoDecoder; frames: VideoFrame[] } | null = null;
+    let primed: { decoder: MoviVideoDecoder; frames: DecodedVideoFrame[] } | null = null;
     // Set when the prime ran out of clock rather than bailing for a structural
     // reason (no shared origin, a paused player, a software-backed decoder).
     // That distinction is what the abandon below turns on.
@@ -6994,7 +6995,7 @@ export class MoviPlayer extends EventEmitter<PlayerEventMap> {
   /** Turns this source has come back round, from 1. Reset when the source is. */
   private _loopCount = 0;
   private _loopPrerolling = false;
-  private _loopPrerollFrames: VideoFrame[] = [];
+  private _loopPrerollFrames: DecodedVideoFrame[] = [];
   /** This pass turns over on the SOUND's seam, not the picture's — see
    *  maybeCompleteLoopWrap. */
   private _loopWithSound = false;
@@ -17747,9 +17748,9 @@ export class MoviPlayer extends EventEmitter<PlayerEventMap> {
     newStartTime: number,
     prepDeadline: number,
     status: { exhausted: boolean; readInFlight?: Promise<unknown> },
-  ): Promise<{ decoder: MoviVideoDecoder; frames: VideoFrame[] } | null> {
-    const staged: VideoFrame[] = [];
-    const mediaTime = (f: VideoFrame) => f.timestamp / 1_000_000 - newStartTime;
+  ): Promise<{ decoder: MoviVideoDecoder; frames: DecodedVideoFrame[] } | null> {
+    const staged: DecodedVideoFrame[] = [];
+    const mediaTime = (f: DecodedVideoFrame) => f.timestamp / 1_000_000 - newStartTime;
     const dropStale = () => {
       const floor = this.getCurrentTime() - 0.05;
       while (staged.length > 0 && mediaTime(staged[0]) < floor) {
