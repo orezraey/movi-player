@@ -5,8 +5,15 @@
  * the main-thread demuxer or requiring COOP/COEP.
  */
 
-#include "movi.h"
+#include <emscripten.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/avutil.h>
 #include <libavutil/imgutils.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct {
   AVCodecContext *dec_ctx;
@@ -152,7 +159,12 @@ int movi_sw_open_video(MoviSwContext *ctx, int codec_id, int width, int height,
   c->width = width > 0 ? width : 0;
   c->height = height > 0 ? height : 0;
   c->pkt_timebase = (AVRational){1, 1000000};
-  c->thread_count = thread_count > 1 ? thread_count : 1;
+  if (thread_count > 1) {
+    c->thread_count = thread_count;
+    c->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+  } else {
+    c->thread_count = 1;
+  }
   if (sw_copy_extradata(c, extradata, extradata_size) < 0) {
     avcodec_free_context(&c);
     return -4;
